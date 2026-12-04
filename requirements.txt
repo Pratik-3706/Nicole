@@ -1,0 +1,10 @@
+# PyTorch with CUDA: install from the matching index first, e.g.
+#   pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
+torch>=2.6
+miditok==3.1.1
+symusic==0.6.0
+transformers>=5.0
+safetensors>=0.4
+numpy>=2.0
+soundfile>=0.12
+tqdm

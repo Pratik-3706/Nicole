@@ -1,0 +1,45 @@
+# --- datasets: raw downloads, filtered MIDI, tokenized/embedded data ---
+data/
+*.tar.gz
+*.jsonl
+*.npy
+*.bin
+*.mid
+*.midi
+
+# --- models & training runs: weights, optimizer states, logs, metrics ---
+runs/
+checkpoints/
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+
+# --- generated audio / previews ---
+outputs/
+*.wav
+*.flac
+*.mp3
+
+# --- third-party binaries and soundfonts (downloaded separately) ---
+tools/
+*.sf2
+*.sf3
+
+# --- Python / environments ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# --- caches, editors, OS ---
+.cache/
+.huggingface/
+.vscode/
+.idea/
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
