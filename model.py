@@ -197,10 +197,13 @@ class MusicTransformer(nn.Module):
         return self.null_emb[None, :].expand(batch, -1)
 
     # ---- forward ----
-    def forward(self, tokens: torch.Tensor, clap: torch.Tensor, cond_drop: bool | None = None):
+    def forward(self, tokens: torch.Tensor, clap: torch.Tensor, cond_drop: bool | None = None,
+                null_mask: torch.Tensor | None = None):
         """Training / full-sequence forward.
 
         tokens: (B, L) discrete input tokens. clap: (B, 512).
+        null_mask: optional (B,) bool, True where no matching text exists: those rows always use the
+        learned null embedding (in addition to the random condition dropout during training).
         Returns logits for the L discrete positions only: (B, L, V).
         logits[:, i] is the prediction for the token that follows tokens[:, i].
         The K prefix positions produce no logits and receive no loss.
@@ -211,6 +214,8 @@ class MusicTransformer(nn.Module):
         drop_mask = None
         if cond_drop and self.cfg.cond_drop_prob > 0:
             drop_mask = torch.rand(B, device=tokens.device) < self.cfg.cond_drop_prob
+        if null_mask is not None:
+            drop_mask = null_mask if drop_mask is None else (drop_mask | null_mask)
         pre = self.prefix(clap, drop_mask)
         x = torch.cat([pre.to(self.tok_emb.weight.dtype), self.tok_emb(tokens)], dim=1)
         x = self.emb_drop(x)

@@ -182,12 +182,13 @@ def find_latest(run_dir: Path) -> Path | None:
 def evaluate(model, loader, pad_id, dev, max_batches=None):
     model.eval()
     tot, n = 0.0, 0
-    for b, (inp, tgt, clap) in enumerate(loader):
+    for b, (inp, tgt, clap, has_text) in enumerate(loader):
         if max_batches is not None and b >= max_batches:
             break
         inp, tgt, clap = inp.to(dev, non_blocking=True), tgt.to(dev, non_blocking=True), clap.to(dev)
+        null = ~has_text.to(dev)
         with torch.autocast("cuda", dtype=torch.float16):
-            logits = model(inp, clap, cond_drop=False)
+            logits = model(inp, clap, cond_drop=False, null_mask=null)
         loss = lm_loss(logits, tgt, pad_id, reduction="sum")
         check_finite(loss, "validation")
         tot += loss.item()
@@ -200,6 +201,9 @@ def evaluate(model, loader, pad_id, dev, max_batches=None):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--run", default="v1")
+    p.add_argument("--proc", default=str(PROC), help="preprocessed data folder (v1: data/processed, piano: data/processed_piano)")
+    p.add_argument("--text_only", action="store_true", help="train only on sequences that have text (stage 2)")
+    p.add_argument("--init_from", default=None, help="start from these model weights (fresh optimizer/schedule), e.g. a stage-1 checkpoint")
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--micro_batch", type=int, default=16)
     p.add_argument("--accum", type=int, default=2)
@@ -238,16 +242,27 @@ def main():
 
     run_dir = ROOT / "runs" / a.run
     run_dir.mkdir(parents=True, exist_ok=True)
-    cfg = model_config_from_data(d_model=a.d_model, n_layers=a.n_layers, n_heads=a.n_heads,
+    proc_dir = Path(a.proc)
+    cfg = model_config_from_data(proc_dir, d_model=a.d_model, n_layers=a.n_layers, n_heads=a.n_heads,
                                  ffn_hidden=a.ffn_hidden, max_seq_len=a.max_len, n_prefix=a.n_prefix,
                                  dropout=a.dropout, cond_drop_prob=a.cond_drop)
     model = MusicTransformer(cfg).to(dev)
     model.gradient_checkpointing = a.grad_ckpt
+    if a.init_from:
+        if a.resume:
+            raise SystemExit("--init_from starts a new run; use --resume to continue an existing one")
+        src = json.loads((Path(a.init_from) / "state.json").read_text())["model_config"]
+        if src != cfg.to_dict() and {k: v for k, v in src.items() if k not in ("dropout", "cond_drop_prob")} != \
+                {k: v for k, v in cfg.to_dict().items() if k not in ("dropout", "cond_drop_prob")}:
+            raise SystemExit(f"--init_from architecture differs from this run's: {src} vs {cfg.to_dict()}")
+        model.load_state_dict(load_file(str(Path(a.init_from) / "model.safetensors")))
+        print(f"[init] weights from {a.init_from}", flush=True)
     (run_dir / "config.json").write_text(json.dumps({"model": cfg.to_dict(), "train": vars(a)}, indent=1))
     print(f"[model] {model.num_params()/1e6:.2f}M params | {cfg}", flush=True)
 
-    train_ds = TokenDataset("train", a.max_len, train=True, limit=a.limit_train)
-    val_ds = TokenDataset("val", a.max_len, train=False)
+    train_ds = TokenDataset("train", a.max_len, train=True, limit=a.limit_train, proc_dir=proc_dir,
+                            text_only=a.text_only)
+    val_ds = TokenDataset("val", a.max_len, train=False, proc_dir=proc_dir, text_only=a.text_only)
     sampler = EpochSampler(len(train_ds), a.seed)
     train_dl = DataLoader(train_ds, batch_size=a.micro_batch, sampler=sampler, drop_last=True,
                           num_workers=a.workers, pin_memory=True, worker_init_fn=seed_worker,
@@ -293,7 +308,7 @@ def main():
     def snapshot(epoch, micro_done, acc, complete, extra=None):
         meta = {"epoch": epoch, "step": step, "epoch_complete": complete, "micro_in_epoch": micro_done,
                 "micro_batch": a.micro_batch, "accum": a.accum, "accumulators": acc,
-                "model_config": cfg.to_dict(), "saved_at": time.time()}
+                "model_config": cfg.to_dict(), "proc_dir": str(proc_dir), "saved_at": time.time()}
         if extra:
             meta.update(extra)
         return meta
@@ -310,12 +325,13 @@ def main():
         win_loss, win_tok, t_win = 0.0, 0, time.time()
         opt.zero_grad(set_to_none=True)
         try:
-            for it, (inp, tgt, clap) in enumerate(train_dl, start=micro0):
+            for it, (inp, tgt, clap, has_text) in enumerate(train_dl, start=micro0):
                 inp = inp.to(dev, non_blocking=True)
                 tgt = tgt.to(dev, non_blocking=True)
                 clap = clap.to(dev, non_blocking=True)
+                null = ~has_text.to(dev, non_blocking=True)
                 with torch.autocast("cuda", dtype=torch.float16):
-                    logits = model(inp, clap)
+                    logits = model(inp, clap, null_mask=null)
                 loss = lm_loss(logits, tgt, pad)
                 check_finite(loss, f"epoch {epoch} iter {it}")
                 scaler.scale(loss / a.accum).backward()

@@ -43,3 +43,6 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# --- local multi-agent board ---
+.swarm/

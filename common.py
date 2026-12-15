@@ -67,12 +67,15 @@ def tempo_bin_center(b: int) -> float:
 class MetaVocab:
     """Discrete metadata control tokens, offset after the MidiTok vocabulary."""
 
-    def __init__(self, offset: int):
+    def __init__(self, offset: int, instruments: bool = True):
+        """instruments=False is the piano-only profile: no INST tokens; block = KEY TS TEMPO META_END."""
         self.offset = offset
+        self.instruments = instruments
         names = ["META_END", "KEY_UNK"] + [f"KEY_{k.replace(' ', '_')}" for k in KEYS]
         names += [f"TS_{t}" for t in TIME_SIGNATURES]
         names += [f"TEMPO_{i}" for i in range(len(TEMPO_EDGES))]
-        names += [f"INST_{p}" for p in range(129)]  # 0..127 GM programs, 128 = drums
+        if instruments:
+            names += [f"INST_{p}" for p in range(129)]  # 0..127 GM programs, 128 = drums
         self.names = names
         self.name_to_id = {n: offset + i for i, n in enumerate(names)}
         self.id_to_name = {v: k for k, v in self.name_to_id.items()}
@@ -102,22 +105,24 @@ class MetaVocab:
     def ids_of_prefix(self, prefix: str) -> list[int]:
         return [i for n, i in self.name_to_id.items() if n.startswith(prefix)]
 
-    def encode(self, key: str | None, ts: str, bpm: float, instruments: list[int]) -> list[int]:
-        """Metadata block WITHOUT the leading BOS: KEY TS TEMPO INST.. META_END."""
-        inst = [int(p) for p in instruments][:MAX_META_INSTRUMENTS]
+    def encode(self, key: str | None, ts: str, bpm: float, instruments: list[int] | None = None) -> list[int]:
+        """Metadata block WITHOUT the leading BOS: KEY TS TEMPO [INST..] META_END."""
+        if not self.instruments:
+            return [self.key_id(key), self.ts_id(ts), self.tempo_id(bpm), self.meta_end]
+        inst = [int(p) for p in (instruments or [])][:MAX_META_INSTRUMENTS]
         if not inst:
             raise ValueError("at least one instrument is required for the metadata block")
         return ([self.key_id(key), self.ts_id(ts), self.tempo_id(bpm)]
                 + [self.inst_id(p) for p in inst] + [self.meta_end])
 
     def save(self, path: Path):
-        path.write_text(json.dumps({"offset": self.offset, "names": self.names,
+        path.write_text(json.dumps({"offset": self.offset, "names": self.names, "instruments": self.instruments,
                                     "tempo_edges": TEMPO_EDGES, "time_signatures": TIME_SIGNATURES}, indent=1))
 
     @classmethod
     def load(cls, path: Path) -> "MetaVocab":
         d = json.loads(path.read_text())
-        mv = cls(d["offset"])
+        mv = cls(d["offset"], d.get("instruments", True))
         if mv.names != d["names"] or d["tempo_edges"] != TEMPO_EDGES:
             raise RuntimeError(f"metadata vocab at {path} does not match code definition")
         return mv
@@ -139,6 +144,42 @@ def build_tokenizer():
         time_signature_range=_TS_RANGE,
         use_programs=True,
         one_token_stream_for_programs=True,
+        num_tempos=32,
+        tempo_range=(40, 250),
+    )
+    return REMI(cfg)
+
+
+_CHROMA = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+
+
+def transpose_key(key: str | None, semitones: int) -> str | None:
+    """'F minor', +2 -> 'G minor'. Spelling follows KEYS."""
+    k = normalise_key(key)
+    if k is None:
+        return None
+    note, mode = k.split()
+    return f"{_CHROMA[(_CHROMA.index(note) + semitones) % 12]} {mode}"
+
+
+def build_piano_tokenizer():
+    """Piano-only REMI: no Program tokens (single instrument), chords, tempos, time signatures,
+    and sustain-pedal tokens (essential for piano legato), 32 velocity levels for dynamics."""
+    from miditok import REMI, TokenizerConfig
+
+    cfg = TokenizerConfig(
+        pitch_range=(21, 108),   # this MidiTok version treats the upper bound as inclusive: A0..C8
+        beat_res={(0, 4): 8, (4, 12): 4},
+        num_velocities=32,
+        special_tokens=["PAD", "BOS", "EOS"],
+        use_chords=True,
+        use_rests=False,
+        use_tempos=True,
+        use_time_signatures=True,
+        time_signature_range=_TS_RANGE,
+        use_sustain_pedals=True,
+        sustain_pedal_duration=False,
+        use_programs=False,
         num_tempos=32,
         tempo_range=(40, 250),
     )

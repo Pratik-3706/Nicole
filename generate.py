@@ -105,19 +105,29 @@ class Sampler:
         self.V = V
         self.vocab_midi = info["vocab_midi"]
         self.bar_id = info["bar_id"]
+        self.piano = info.get("profile") == "piano"
+        # expansion of every MIDI-vocab id into base REMI tokens (identity without BPE)
+        proc = Path(a.proc_resolved)
+        if (proc / "bpe_expansion.json").exists():
+            self.expansion = json.loads((proc / "bpe_expansion.json").read_text())
+        else:
+            self.expansion = [[tok[i]] for i in range(self.vocab_midi)]
+        self.bar_ids = {i for i, v in enumerate(self.expansion) if v and v[0] == "Bar_None"}
         self.key_ids = [i for i in mv.ids_of_prefix("KEY_") if i != mv.name_to_id["KEY_UNK"]]
         self.tempo_ids = mv.ids_of_prefix("TEMPO_")
         self.ts_ids = mv.ids_of_prefix("TS_")
         self.inst_ids = mv.ids_of_prefix("INST_")
         self.music_mask = torch.zeros(V, dtype=torch.bool, device=dev)
         self.music_mask[:self.vocab_midi] = True
-        for t in (info["pad_id"], info["bos_id"], info["eos_id"]):
+        for t in [info["pad_id"], info["bos_id"], info["eos_id"]] + list(info.get("empty_ids", [])):
             self.music_mask[t] = False
+        self.bar_mask = torch.zeros(V, dtype=torch.bool, device=dev)
+        self.bar_mask[sorted(self.bar_ids)] = True
         self.program_tok = {}
         for name, i in tok.vocab.items():
             if name.startswith("Program_"):
                 self.program_tok[int(name.split("_")[1])] = i
-        self.tempo_tok_ids = {i for n, i in tok.vocab.items() if n.startswith("Tempo_")}
+        self.tempo_tok_ids = {i for i, v in enumerate(self.expansion) if any(t.startswith("Tempo_") for t in v)}
         self.gen = torch.Generator(device=dev)
         self.gen.manual_seed(a.seed)
         self.max_ctx = cfg.max_seq_len  # discrete tokens the model was trained on
@@ -177,7 +187,9 @@ class Sampler:
         seq.append(tok); logits = self.step(tok)
         tok = self.mv.tempo_id(bpm) if bpm else self.sample(logits, self.tempo_ids)
         seq.append(tok); logits = self.step(tok)
-        if instruments:
+        if not self.mv.instruments:
+            pass                                   # piano profile: no instrument slots
+        elif instruments:
             for p in instruments[:4]:
                 tok = self.mv.inst_id(p)
                 seq.append(tok); logits = self.step(tok)
@@ -201,12 +213,14 @@ class Sampler:
         key = next(n for n in names if n.startswith("KEY_"))[4:].replace("_", " ")
         ts = next(n for n in names if n.startswith("TS_"))[3:]
         tb = int(next(n for n in names if n.startswith("TEMPO_")).split("_")[1])
-        inst = [int(n.split("_")[1]) for n in names if n.startswith("INST_")]
+        inst = [int(n.split("_")[1]) for n in names if n.startswith("INST_")] if self.mv.instruments else [0]
         return {"key": key, "time_signature": ts, "tempo_bin": tb, "tempo_bpm_center": tempo_bin_center(tb),
                 "instruments": inst}
 
     def music_allowed(self, programs: list[int]):
         allowed = self.music_mask.clone()
+        if self.piano:
+            return allowed                          # no Program tokens exist: only piano can be produced
         if self.a.constrain_programs:
             keep = {(-1 if p == 128 else p) for p in programs}
             for prog, tid in self.program_tok.items():
@@ -223,11 +237,10 @@ class Sampler:
         # n_bars+1 means n_bars bars are complete -> stop without appending it.
         new, bars_started = [], 0
         budget = self.a.max_tokens_per_bar * n_bars
-        bar_only = torch.zeros_like(allowed)
-        bar_only[self.bar_id] = True
+        bar_only = self.bar_mask & allowed
         while True:
             tok = self.sample(logits, bar_only if (not ctx and not new) else allowed)
-            if tok == self.bar_id:
+            if tok in self.bar_ids:
                 bars_started += 1
                 if bars_started == n_bars + 1:
                     break
@@ -238,7 +251,7 @@ class Sampler:
             # keep within the trained context window: re-prime with head + the most recent bars
             if self.n_tokens >= self.max_ctx:
                 recent = ctx + new
-                bars = [i for i, t in enumerate(recent) if t == self.bar_id]
+                bars = [i for i, t in enumerate(recent) if t in self.bar_ids]
                 cut = next((b for b in bars if len(recent) - b <= self.max_ctx // 2), bars[-1] if bars else 0)
                 logits = self.start(head + recent[cut:], clap)
             else:
@@ -246,8 +259,8 @@ class Sampler:
         return new
 
 
-def bars_of(tokens: list[int], bar_id: int) -> list[int]:
-    return [i for i, t in enumerate(tokens) if t == bar_id]
+def bars_of(tokens: list[int], bar_ids: set[int]) -> list[int]:
+    return [i for i, t in enumerate(tokens) if t in bar_ids]
 
 
 def bar_start_tick(score, bar_index: int) -> int:
@@ -305,8 +318,10 @@ def run(a) -> dict:
     # 1) CLAP (loaded, used, unloaded before the music model is loaded)
     claps = clap_encode(prompts, a.clap_model)
 
-    # 2) music model + exact tokenizer/vocab used in preprocessing
-    proc = Path(a.proc)
+    # 2) music model + exact tokenizer/vocab used in preprocessing (folder recorded in the checkpoint)
+    ck_state = json.loads((Path(a.ckpt) / "state.json").read_text())
+    proc = Path(a.proc or ck_state.get("proc_dir") or PROC)
+    a.proc_resolved = str(proc)
     tok = load_tokenizer(proc / "tokenizer.json")
     mv = MetaVocab.load(proc / "meta_vocab.json")
     info = json.loads((proc / "vocab_info.json").read_text())
@@ -331,14 +346,14 @@ def run(a) -> dict:
             locked_inst = locked_inst or meta["instruments"]
             ctx = []
         else:
-            starts = bars_of(music, S.bar_id)
+            starts = bars_of(music, S.bar_ids)
             keep_from = starts[-a.context_bars] if len(starts) >= a.context_bars else 0
             ctx = music[keep_from:]
             # feed the retained bars under the NEW conditioning prefix
             logits = S.start(meta_seq + ctx, clap)
         allowed = S.music_allowed(meta["instruments"])
         new = S.generate_bars(meta_seq, ctx, logits, clap, a.bars_per_phase, allowed)
-        start_bar = len(bars_of(music, S.bar_id)) + 1
+        start_bar = len(bars_of(music, S.bar_ids)) + 1
         music += new
         phases_report.append({"prompt": prompt, "metadata": meta, "context_tokens": len(ctx),
                               "new_tokens": len(new), "bars": [start_bar, start_bar + a.bars_per_phase - 1],
@@ -349,10 +364,17 @@ def run(a) -> dict:
     # 3) decode -> MIDI
     from miditok import TokSequence
     from symusic import Tempo
-    seq = TokSequence(ids=music)
+    if S.piano:
+        seq = TokSequence(tokens=[t for i in music for t in S.expansion[i]])   # BPE ids -> base REMI tokens
+    else:
+        seq = TokSequence(ids=music)
     tok.complete_sequence(seq)
     err = float(tok.tokens_errors(seq))
-    score = tok.decode(seq)
+    score = tok.decode(seq if tok.one_token_stream else [seq])
+    if S.piano:
+        bad = [(int(t.program), bool(t.is_drum)) for t in score.tracks if int(t.program) != 0 or t.is_drum]
+        if bad or len(score.tracks) != 1:
+            raise RuntimeError(f"piano profile produced non-piano output: tracks {bad or len(score.tracks)}")
     inserted = []
     for pi, ph in enumerate(phases_report):
         if not ph["emitted_tempo_token"]:
@@ -386,7 +408,9 @@ def run(a) -> dict:
            "midi_tracks": [{"program": int(t.program), "is_drum": bool(t.is_drum), "notes": len(t.notes)}
                            for t in back.tracks],
            "midi_duration_s": float(back.to("second").end()),
-           "midi_bars_detected": len(bars_of(music, S.bar_id)),
+           "midi_bars_detected": len(bars_of(music, S.bar_ids)),
+           "profile": "piano" if S.piano else "v1",
+           "sustain_intervals": len(back.tracks[0].pedals) if back.tracks else 0,
            "wav_duration_s": len(audio) / sr, "wav_sample_rate": sr,
            "wav_rms": float(np.sqrt(np.mean(np.square(audio)))) if len(audio) else 0.0,
            "wav_bytes": wav.stat().st_size, "midi_bytes": mid.stat().st_size}
@@ -401,7 +425,7 @@ def build_argparser():
     p.add_argument("--text", help="natural-language prompt; transitions like 'which goes anxious' are split into phases")
     p.add_argument("--prompt", action="append", help="explicit phase prompt (repeat for multiple phases)")
     p.add_argument("--out", default=str(ROOT / "outputs" / "sample"))
-    p.add_argument("--proc", default=str(PROC))
+    p.add_argument("--proc", default=None, help="preprocessed data folder; default: the one recorded in the checkpoint")
     p.add_argument("--soundfont", choices=sorted(SOUNDFONTS), default="musescore",
                    help="bundled soundfont used for rendering (ignored if --sf2 is given)")
     p.add_argument("--sf2", default=None, help="path to any other .sf2 file")

@@ -25,7 +25,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from common import PROC, ROOT, MetaVocab
+from common import PROC as DEFAULT_PROC, ROOT, MetaVocab
+
+PROC = DEFAULT_PROC   # set by --proc (v1: data/processed, piano: data/processed_piano*)
 from dataset import TokenDataset
 from model import MusicTransformer
 from train import lm_loss, make_optimizer, make_scheduler, model_config_from_data
@@ -42,17 +44,17 @@ def record(name, ok: bool, **info):
 def real_batch(n: int, max_len: int = 1024, split: str = "train", min_len: int | None = None):
     """First n real sequences of a split (deterministic start windows), optionally only those
     with at least min_len tokens (so VRAM is measured on full-length windows)."""
-    ds = TokenDataset(split, max_len, train=False, mode="piece")  # item i = start window of piece i
+    ds = TokenDataset(split, max_len, train=False, mode="piece", proc_dir=PROC)  # item i = start window of piece i
     idx = [i for i in range(len(ds.index)) if min_len is None or ds.index[i][1] >= min_len][:n]
     if len(idx) < n:
         raise RuntimeError(f"only {len(idx)} sequences in {split} with >= {min_len} tokens")
     items = [ds[i] for i in idx]
-    inp, tgt, clap = (torch.stack(x) for x in zip(*items))
+    inp, tgt, clap, _has_text = (torch.stack(x) for x in zip(*items))
     return inp.to(DEV), tgt.to(DEV), clap.to(DEV)
 
 
 def fresh_model(**over):
-    cfg = model_config_from_data(**over)
+    cfg = model_config_from_data(PROC, **over)
     torch.manual_seed(0)
     return MusicTransformer(cfg).to(DEV), cfg
 
@@ -269,12 +271,15 @@ def audit_end_to_end(ckpt: str, text: str):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", default=None)
+    p.add_argument("--proc", default=str(DEFAULT_PROC), help="preprocessed data folder to audit with")
     p.add_argument("--only", nargs="*", default=None, help="subset of audits, e.g. 1 2 5")
     p.add_argument("--micro_batch", type=int, default=8)
     p.add_argument("--accum", type=int, default=4)
     p.add_argument("--overfit_steps", type=int, default=200)
     p.add_argument("--text", default="sad piano beats which goes anxious")
     a = p.parse_args()
+    global PROC
+    PROC = Path(a.proc)
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA required")
     run_all = a.only is None

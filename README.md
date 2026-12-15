@@ -1,94 +1,73 @@
-# Nicole: text → MIDI → audio (experiment)
+# Nicole LXM
 
-> **Status: experimental research project.** This is a work-in-progress experiment, not a
-> finished product. The model is still training, outputs are rough, and text-to-mood control
-> is not reliable yet. Interfaces, defaults and results may change at any time.
+> **Experimental.** Work in progress: models are still being trained and outputs are not yet
+> production quality.
 
-A from-scratch decoder-only Transformer that turns a text prompt, including mood transitions
-such as `"sad piano beats which goes anxious"`, into a `.mid` file and renders it to `.wav`.
-It is built to train on a single 4 GB laptop GPU.
+**Nicole LXM** is a text-to-piano model. You describe a piece in words, for example
+`"calm classical piano which goes dark and dramatic"`, and it writes a **solo piano MIDI file**,
+optionally rendered to `.wav`. It generates piano only: no other instruments, no drums.
 
-## Pipeline
+## Naming
 
-| Stage | Script | What it does |
-|---|---|---|
-| 1 | `data_prep.py` | Streams a captioned MIDI corpus (a JSON Lines metadata file plus a `.tar.gz` of MIDI files) in one pass. Filters to clean 1–4-instrument files with a supported time signature, confident tags and sensible length/density. Splits strictly by the corpus' own train/test flag; validation is carved from train only. |
-| 2 | `preprocess.py` | MidiTok REMI (programs, chords, tempos, time signatures) → flat `uint16` memmap. Prepends `KEY / TS / TEMPO / INST… / META_END` control tokens. Encodes captions offline with a frozen CLAP text encoder (FP16), then unloads it. |
-| 3 | `model.py` | 8-layer, d=512, 8-head decoder: RoPE, RMSNorm, SwiGLU, causal SDPA. CLAP embedding → 2-layer MLP → 8 soft prefix tokens, plus a learned null embedding (10% condition dropout) for classifier-free guidance. ~26M parameters. |
-| 4 | `train.py` | AdamW, linear warmup + cosine decay, grad-clip 1.0, FP16 autocast + GradScaler, gradient checkpointing, gradient accumulation. Crash-proof: atomic resumable checkpoints every N steps with exact mid-epoch resume (`--resume latest`). |
-| 5 | `generate.py` | CFG + temperature/top-k/top-p sampling with grammar-constrained metadata. Phased mood transitions: bars 1–8 on prompt 1, keep the last bars as context, swap the prompt, bars 9–16. MidiTok decode, then FluidSynth render. |
-| 6 | `verify.py` | Audits: gradient flow, causal masking, conditioning sensitivity, overfit sanity, VRAM budget, end-to-end artifact. |
+Models are named **`Nicole LXM X.Y`**, e.g. `Nicole LXM 0.1`, `Nicole LXM 3.1`.
 
-Data, checkpoints, generated audio and third-party binaries are **not** part of this repository
-(see `.gitignore`). Put your own metadata file and MIDI archive in `data/raw/`, or pass
-`--meta` / `--tar` to `data_prep.py`.
+- **X** is the generation: architecture, tokenizer or training-data changes.
+- **Y** is the revision within a generation: retraining or fine-tuning.
 
-## Setup
+The current generation is **Nicole LXM 0.x**.
 
-```powershell
-python -m venv .venv
-.venv\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cu124
-.venv\Scripts\pip install -r requirements.txt
+## How it works
+
+- **Data:** piano parts extracted from a captioned MIDI corpus, with sustain pedal kept.
+  Splits follow the corpus' own train/test split.
+- **Tokens:** REMI with 88 keys, sustain pedal, chords, tempo and time signature, plus BPE.
+  Each sequence starts with key / time-signature / tempo control tokens.
+- **Model:** decoder-only Transformer (RoPE, RMSNorm, SwiGLU). Text goes through a frozen CLAP
+  encoder and becomes soft prefix tokens. Classifier-free guidance is supported.
+- **Training:** two stages. Stage 1 learns piano music; stage 2 fine-tunes on pieces whose captions
+  describe them. Training is FP16 with gradient checkpointing, and checkpoints are saved regularly
+  and resume exactly (`--resume latest`).
+- **Generation:** single prompts or phased mood transitions. Output is checked to be a single piano
+  track.
+
+| Script | Purpose |
+|---|---|
+| `piano_prep.py` | extract piano parts → `data/prep_piano/` |
+| `piano_preprocess.py` | BPE, transposition augmentation, caption variants, CLAP → `data/processed_piano/` |
+| `piano_checks.py` | data integrity audit (splits, sustain, vocabulary) |
+| `train.py` | training (stage 1 / stage 2) |
+| `generate.py` | text → piano MIDI / WAV |
+| `piano_eval.py` | musical metrics vs. real held-out pieces |
+
+## Quick start
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cu124
+pip install -r requirements.txt
+
+python piano_prep.py --meta <metadata.jsonl> --tar <midi_archive.tar.gz>
+python piano_preprocess.py
+python piano_checks.py
+
+# stage 1: music
+python train.py --run lxm/stage1 --proc data/processed_piano --max_len 2048 --epochs 3
+# stage 2: text
+python train.py --run lxm/stage2 --proc data/processed_piano --max_len 2048 --epochs 2 \
+                --text_only --init_from runs/lxm/stage1/ckpt_ep002
+
+python generate.py --ckpt runs/lxm/stage2/ckpt_ep001 --text "calm classical piano which goes dark" \
+                   --sf2 path/to/soundfont.sf2 --out outputs/sample
 ```
 
-To render audio you need FluidSynth (on `PATH`, or at `tools/fluidsynth/bin/`) and a General MIDI
-soundfont in `tools/soundfonts/` (see *Rendering* below).
+Useful generation options: `--key "A minor"`, `--bpm 70 --bpm 140` (one per phase),
+`--guidance_scale`, `--temperature`, `--top_p`, `--bars_per_phase`.
 
-## Run
+## Compute
 
-```powershell
-python data_prep.py
-python preprocess.py
-python verify.py --only 1 2 4 5
-python train.py --run v1 --epochs 10 --stop_after_epochs 1 --micro_batch 16 --accum 2 --log_every 10 --save_every 250
-python verify.py --ckpt runs/v1/ckpt_ep000 --only 3 6
-python generate.py --ckpt runs/v1/ckpt_ep000 --text "sad piano beats which goes anxious" --out outputs/sad_to_anxious
-```
+| Setup | Model | Peak VRAM | Speed (measured) |
+|---|---|---|---|
+| 4 GB laptop GPU (RTX 2050) | 30M, 2,048-token context | 1.7 GB | ~9–13k tokens/s |
+| 4 GB laptop GPU (RTX 2050) | 98M (12 layers, d=768), 2,048-token context | 2.0 GB | ~4.9k tokens/s |
 
-If training stops for any reason, re-run the same `train.py` command with `--resume latest`. It
-continues from the newest complete checkpoint, with the same data order, LR schedule and
-optimizer state.
-
-Measured on an RTX 2050 (4 GB, Windows): peak allocated VRAM is 1.18 GB at micro-batch 16 ×
-1024 tokens with gradient checkpointing, at about 14–15k target tokens/s.
-
-## Continue training on Colab
-
-The LR schedule spans `--epochs`. `--stop_after_epochs` only ends a session, so resuming
-elsewhere continues the same curve.
-
-1. Copy the code, `data/processed/` and `runs/v1/` to Google Drive.
-2. In a GPU runtime, copy `data/processed/` to the local disk for speed (keep `runs/` on Drive),
-   then:
-
-```python
-!pip -q install miditok==3.1.1 symusic==0.6.0 "transformers>=5" safetensors soundfile
-!apt-get -qq install -y fluidsynth
-!python train.py --run v1 --epochs 10 --micro_batch 32 --accum 1 --resume latest
-```
-
-`--micro_batch 32 --accum 1` keeps the same effective batch. On GPUs with 16 GB or more,
-`--no-grad_ckpt` trades memory for speed.
-
-## Rendering
-
-`generate.py --soundfont musescore` (default) expects `tools/soundfonts/MuseScore_General_Full.sf2`.
-`--soundfont fluidr3` expects `tools/soundfonts/FluidR3_GM.sf2`. `--sf2 path/to/file.sf2` uses any
-other soundfont. Both named soundfonts are MIT-licensed General MIDI banks, available for example
-from Debian's `musescore-general-soundfont-lossless` and `fluid-soundfont-gm` packages.
-
-## Generation options
-
-`--guidance_scale` (default 3.0), `--temperature`, `--top_p`, `--top_k`, `--bars_per_phase 8`,
-`--context_bars 4`. Metadata is sampled by the model unless you pin it with `--key "A minor"`,
-`--time_signature 4/4`, `--bpm 70 --bpm 140` (one per phase), or `--instruments 0` (GM programs;
-128 = drums).
-
-## Known limitations (experiment notes)
-
-- Mood words that are rare in the training captions (e.g. "sad", "anxious") are not followed
-  reliably. Pinning key and tempo, or using more common descriptive words, helps.
-- When the model picks an unusual instrument set itself, early checkpoints can get stuck
-  stacking notes inside one bar. Pinning `--instruments` avoids this for now.
-- Flash-Attention is unavailable in the Windows PyTorch build, so SDPA uses the
-  memory-efficient kernel locally.
+One training epoch is about 400M tokens. The 30M model trains locally; the 98M model is meant for a
+cloud GPU (Colab L4 / A100). Each 98M checkpoint, with its optimizer state, is about 1.2 GB.
