@@ -3,71 +3,77 @@
 > **Experimental.** Work in progress: models are still being trained and outputs are not yet
 > production quality.
 
-**Nicole LXM** is a text-to-piano model. You describe a piece in words, for example
-`"calm classical piano which goes dark and dramatic"`, and it writes a **solo piano MIDI file**,
-optionally rendered to `.wav`. It generates piano only: no other instruments, no drums.
+**Nicole LXM 1.0** is a solo text-to-piano model built on a **Wave–Particle Piano Architecture**.
+Describe a piece in plain English (e.g. `"calm classical piano building into a dark dramatic climax"`),
+and it generates a single-track solo piano MIDI file rendered to `.wav`.
 
-## Naming
+## Architecture (`Nicole LXM 1.0`)
 
-Models are named **`Nicole LXM X.Y`**, e.g. `Nicole LXM 0.1`, `Nicole LXM 3.1`.
+- **Structured Dual-Clock Event Particles (`core/particles.py`):** One atomic event per step
+  (`BAR`, `NOTE`, `PEDAL`, `EOS`) with exact beat grid (24 ticks/quarter), expressive rubato offset,
+  2-hand voice tagging, 88 keys, velocity, duration, and stateful half-pedal (`CC64` 5-level + `CC67`).
+- **88-String & Multi-Pedal Physics Field (`core/physics.py`):** Parallel `cummax` piecewise-analytic
+  string decay, sympathetic overtone coupling, and Plomp–Levelt roughness/pedal-mud readout.
+- **3:1 Hybrid Wave–Particle Backbone (`core/wave_blocks.py`):** Musical-time oscillatory
+  Gated-DeltaNet wave layers ($O(N)$ training, $O(1)$ inference state) interleaved with GQA particle
+  attention (2D beat/pitch RoPE + gated text cross-attention).
+- **Text & Emotion Trajectory (`core/conditioning.py`):** Offline `flan-t5-large` encoder + CLAP
+  anchor compressed by a Q-Former, plus a continuous 10-axis per-bar emotion/texture wave planner
+  for seamless single-pass mood transitions.
+- **Collapse Head (`core/model.py`):** Factorized causal event head with pre-strike physics decay,
+  a 1D pitch-interval convolution, and roughness-aware pedal prediction.
 
-- **X** is the generation: architecture, tokenizer or training-data changes.
-- **Y** is the revision within a generation: retraining or fine-tuning.
+| Preset | Layers | `d_model` | Context | Target GPU |
+|---|---|---|---|---|
+| `lite` | 12 (9W + 2L + 1G) | 512 | 2048 | Laptop / smoke tests |
+| `base` | 16 (12W + 2L + 2G) | 768 | 4096 | L2 / L4 (24 GB), A100 (40 GB) |
+| `pro` | 20 (15W + 3L + 2G) | 1024 | 8192 | A100 (80 GB) |
 
-The current generation is **Nicole LXM 0.x**.
+## Project Structure
 
-## How it works
+```
+core/
+  common.py         # paths, musical constants, key/archive helpers
+  particles.py      # dual-clock event codec, voice tagging, bar waves
+  physics.py        # 88-string + pedal acoustic wave field
+  wave_blocks.py    # Gated-DeltaNet wave layers + GQA particle attention
+  conditioning.py   # Flan-T5 Q-Former + emotion trajectory planner
+  model.py          # NicoleModel + WaveParticleCollapseHead
+  dataset.py        # memory-mapped ParticleDataset
+pipeline/
+  prep.py           # extract solo piano MIDIs with continuous pedals
+  preprocess.py     # particles, augmentation, offline Flan-T5 + CLAP
+  train.py          # BF16/FP16 two-stage training with atomic checkpoints
+  generate.py       # single-pass text -> solo piano MIDI / WAV
+eval/
+  checks.py         # split, pedal, pitch, and roundtrip checks
+  metrics.py        # musical + pedal-roughness + hand-span metrics
+  verify.py         # equivalence, gradient, causality, overfit & cache tests
+notebooks/
+  train_colab.ipynb # Colab training notebook (A100 / L2 / L4)
+```
 
-- **Data:** piano parts extracted from a captioned MIDI corpus, with sustain pedal kept.
-  Splits follow the corpus' own train/test split.
-- **Tokens:** REMI with 88 keys, sustain pedal, chords, tempo and time signature, plus BPE.
-  Each sequence starts with key / time-signature / tempo control tokens.
-- **Model:** decoder-only Transformer (RoPE, RMSNorm, SwiGLU). Text goes through a frozen CLAP
-  encoder and becomes soft prefix tokens. Classifier-free guidance is supported.
-- **Training:** two stages. Stage 1 learns piano music; stage 2 fine-tunes on pieces whose captions
-  describe them. Training is FP16 with gradient checkpointing, and checkpoints are saved regularly
-  and resume exactly (`--resume latest`).
-- **Generation:** single prompts or phased mood transitions. Output is checked to be a single piano
-  track.
-
-| Script | Purpose |
-|---|---|
-| `piano_prep.py` | extract piano parts → `data/prep_piano/` |
-| `piano_preprocess.py` | BPE, transposition augmentation, caption variants, CLAP → `data/processed_piano/` |
-| `piano_checks.py` | data integrity audit (splits, sustain, vocabulary) |
-| `train.py` | training (stage 1 / stage 2) |
-| `generate.py` | text → piano MIDI / WAV |
-| `piano_eval.py` | musical metrics vs. real held-out pieces |
-
-## Quick start
+## Quick Start
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cu124
 pip install -r requirements.txt
 
-python piano_prep.py --meta <metadata.jsonl> --tar <midi_archive.tar.gz>
-python piano_preprocess.py
-python piano_checks.py
+python eval/verify.py --preset lite
 
-# stage 1: music
-python train.py --run lxm/stage1 --proc data/processed_piano --max_len 2048 --epochs 3
-# stage 2: text
-python train.py --run lxm/stage2 --proc data/processed_piano --max_len 2048 --epochs 2 \
-                --text_only --init_from runs/lxm/stage1/ckpt_ep002
+python pipeline/prep.py --meta <metadata.jsonl> --tar <midi_archive.tar.gz>
+python pipeline/preprocess.py
+python eval/checks.py
 
-python generate.py --ckpt runs/lxm/stage2/ckpt_ep001 --text "calm classical piano which goes dark" \
-                   --sf2 path/to/soundfont.sf2 --out outputs/sample
+# Stage 1: music + physics pre-training
+python pipeline/train.py --run lxm1/stage1 --preset base --epochs 6
+
+# Stage 2: text + trajectory fine-tuning
+python pipeline/train.py --run lxm1/stage2 --preset base --epochs 3 \
+                         --text_only --init_from runs/lxm1/stage1/ckpt_ep005
+
+# Generate MIDI + WAV
+python pipeline/generate.py --ckpt runs/lxm1/stage2/ckpt_ep002 \
+                            --text "calm classical piano building into a dark dramatic climax" \
+                            --bars 16 --sf2 path/to/soundfont.sf2 --out outputs/sample
 ```
-
-Useful generation options: `--key "A minor"`, `--bpm 70 --bpm 140` (one per phase),
-`--guidance_scale`, `--temperature`, `--top_p`, `--bars_per_phase`.
-
-## Compute
-
-| Setup | Model | Peak VRAM | Speed (measured) |
-|---|---|---|---|
-| 4 GB laptop GPU (RTX 2050) | 30M, 2,048-token context | 1.7 GB | ~9–13k tokens/s |
-| 4 GB laptop GPU (RTX 2050) | 98M (12 layers, d=768), 2,048-token context | 2.0 GB | ~4.9k tokens/s |
-
-One training epoch is about 400M tokens. The 30M model trains locally; the 98M model is meant for a
-cloud GPU (Colab L4 / A100). Each 98M checkpoint, with its optimizer state, is about 1.2 GB.

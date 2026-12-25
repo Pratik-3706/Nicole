@@ -1,27 +1,4 @@
-"""Piano-only dataset ingestion for the captioned MIDI corpus.
-
-Every file is reduced to a single piano part: all non-drum tracks whose GM program is in the
-piano family (0-7) are merged into one track (program 0), keeping their notes and sustain-pedal
-events, plus the score's tempo, time-signature and key-signature events. Everything else
-(drums, other instruments) is dropped.
-
-Three categories, decided from the metadata and confirmed on the MIDI itself:
-  solo     all instruments are acoustic piano (GM 0-3): music AND caption describe a piano piece.
-           Used for pre-training and, if the caption/tags are confident, for text fine-tuning.
-  family   all instruments are piano-family (GM 0-7, e.g. electric piano, harpsichord):
-           pre-training only.
-  extract  mixed arrangement whose MAIN instrument (most played) is acoustic piano: only the piano
-           part is kept; its caption describes the full band, so it is pre-training only.
-
-The archive is streamed once and never extracted to disk; only the piano parts are written.
-Splits follow the corpus' official train/test flag; validation is a deterministic hash-based
-slice of the official train portion only (no file can appear in two splits).
-
-Outputs (data/prep_piano/):
-  midi/{split}/{id}.mid         piano-only MIDI
-  manifest_{train,val,test}.jsonl
-  prep_report.json
-"""
+"""Extract single-track piano MIDIs with continuous pedals and split manifests."""
 from __future__ import annotations
 
 import argparse
@@ -33,13 +10,14 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from common import DATA, RAW, TIME_SIGNATURES, normalise_key
-from data_prep import h01, match_member
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
-PREP_PIANO = DATA / "prep_piano"
+from core.common import PIANO_PITCH, PREP, RAW, TIME_SIGNATURES, h01, match_member, normalise_key
+
 ACOUSTIC = {0, 1, 2, 3}
 PIANO_FAMILY = set(range(8))
-PIANO_PITCH = (21, 108)
 
 
 def categorize(row: dict) -> str | None:
@@ -78,17 +56,13 @@ def meta_ok(row: dict, a, stats: Counter) -> str | None:
 
 
 def text_ok(row: dict, a) -> bool:
-    """Caption/tag confidence gate for the text fine-tuning subset (solo pieces only)."""
     cap = (row.get("caption") or "").strip()
     gp, mp = row.get("genre_prob") or [0], row.get("mood_prob") or [0]
     return len(cap) >= 20 and gp[0] >= a.genre_prob_min and mp[0] >= a.mood_prob_min
 
 
 def cc64_intervals(track) -> list[tuple[int, int]]:
-    """Sustain-down intervals from a track's RAW CC64 events (value >= 64 = down, < 64 = up).
-    Track.pedals is not used: for some multi-track files the derived pedals are wrong (all start at
-    0), which would erase the releases between presses. A pedal still down at the end of the track
-    is closed at the track's last note end."""
+    """Extract sustain-down intervals from raw CC64 controls."""
     iv, start = [], None
     for c in sorted((c for c in track.controls if c.number == 64), key=lambda c: c.time):
         if c.value >= 64 and start is None:
@@ -104,42 +78,63 @@ def cc64_intervals(track) -> list[tuple[int, int]]:
     return iv
 
 
-def union_intervals(intervals) -> list[list[int]]:
-    merged: list[list[int]] = []
-    for s, e in sorted(intervals):
-        if merged and s <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], e)
-        else:
-            merged.append([s, e])
-    return merged
+def _merge_cc_max(tracks, cc_num: int, min_gap_ticks: int) -> list[tuple[int, int]]:
+    """Merge continuous CC controls across piano tracks using max active value."""
+    events = []
+    for ti, t in enumerate(tracks):
+        for c in t.controls:
+            if c.number == cc_num:
+                events.append((int(c.time), ti, int(c.value)))
+    if not events:
+        return []
+    events.sort(key=lambda x: x[0])
+    active: dict[int, int] = {}
+    out: list[tuple[int, int]] = []
+    for tk, ti, val in events:
+        active[ti] = val
+        mval = max(active.values())
+        if out and tk - out[-1][0] < min_gap_ticks:
+            out[-1] = (out[-1][0], mval)
+        elif not out or mval != out[-1][1]:
+            out.append((tk, mval))
+    return out
 
 
 def extract_piano(data: bytes, a, stats: Counter):
-    """Parse from memory, merge piano-family tracks into one piano track. Returns (score, info)."""
+    """Merge piano-family tracks into a single program-0 track keeping continuous pedals."""
     from symusic import ControlChange, Score, Track
+
     try:
         score = Score.from_midi(data)
     except Exception:
         stats["midi_reject_corrupt"] += 1
         return None, None
+
     piano_tracks = [t for t in score.tracks if not t.is_drum and int(t.program) in PIANO_FAMILY and len(t.notes)]
     if not piano_tracks:
         stats["midi_reject_no_piano_track"] += 1
         return None, None
+
     out = Score(score.ticks_per_quarter)
     out.tempos = score.tempos.copy()
     out.time_signatures = score.time_signatures.copy()
     out.key_signatures = score.key_signatures.copy()
+
     piano = Track(name="piano", program=0, is_drum=False)
     for t in piano_tracks:
         piano.notes.extend(t.notes)
-    # Sustain: read each source track's raw CC64 transitions, take the union of the down intervals
-    # (merged tracks may overlap), and write each merged interval as one CC64 127 ... 0 pair.
-    # symusic serialises CC64 controls (not Track.pedals), so controls are what reaches the file.
-    merged = union_intervals(iv for t in piano_tracks for iv in cc64_intervals(t))
-    for s, e in merged:
-        piano.controls.append(ControlChange(s, 64, 127))
-        piano.controls.append(ControlChange(e, 64, 0))
+
+    tpq = max(int(out.ticks_per_quarter), 1)
+    debounce_ticks = max(1, int(round(tpq * 0.04)))  # ~20ms at 120 BPM
+    cc64 = _merge_cc_max(piano_tracks, 64, debounce_ticks)
+    cc67 = _merge_cc_max(piano_tracks, 67, debounce_ticks)
+    cc66 = _merge_cc_max(piano_tracks, 66, debounce_ticks)
+    for tk, val in cc64:
+        piano.controls.append(ControlChange(tk, 64, val))
+    for tk, val in cc67:
+        piano.controls.append(ControlChange(tk, 67, 127 if val >= 64 else 0))
+    for tk, val in cc66:
+        piano.controls.append(ControlChange(tk, 66, 127 if val >= 64 else 0))
     piano.sort()
     out.tracks.append(piano)
 
@@ -148,40 +143,43 @@ def extract_piano(data: bytes, a, stats: Counter):
     if n < a.min_notes:
         stats["midi_reject_too_few_notes"] += 1
         return None, None
-    tpq = out.ticks_per_quarter
-    span_beats = (piano.end() - piano.start()) / max(tpq, 1)
+
+    span_beats = (piano.end() - piano.start()) / tpq
     if span_beats < a.min_beats:
         stats["midi_reject_too_short"] += 1
         return None, None
-    density = n / max(span_beats, 1e-6)
-    if density > a.max_notes_per_beat:
+
+    if n / max(span_beats, 1e-6) > a.max_notes_per_beat:
         stats["midi_reject_cluttered"] += 1
         return None, None
+
     lo, hi = min(x.pitch for x in notes), max(x.pitch for x in notes)
     if lo < PIANO_PITCH[0] or hi > PIANO_PITCH[1]:
         stats["midi_reject_out_of_piano_range"] += 1
         return None, None
-    # a real piano part plays across the piece, not just an intro or a few hits
-    total_beats = max(t.end() for t in score.tracks if len(t.notes)) / max(tpq, 1)
+
+    total_beats = max(t.end() for t in score.tracks if len(t.notes)) / tpq
     if span_beats < a.min_coverage * total_beats:
         stats["midi_reject_low_coverage"] += 1
         return None, None
-    return out, {"n_notes": n, "beats": round(span_beats, 1), "pitch_lo": lo, "pitch_hi": hi,
-                 "n_pedals": len(merged), "n_source_tracks": len(piano_tracks), "_pedal_iv": merged}
 
-
-def pedal_roundtrip_ok(score, expected: list[list[int]]) -> bool:
-    """Serialise to MIDI bytes, parse back, and require the raw CC64 intervals to equal `expected`."""
-    from symusic import Score
-    back = Score.from_midi(score.dumps_midi())
-    return len(back.tracks) == 1 and [list(x) for x in cc64_intervals(back.tracks[0])] == [list(x) for x in expected]
+    info = {
+        "n_notes": n,
+        "beats": round(span_beats, 1),
+        "pitch_lo": lo,
+        "pitch_hi": hi,
+        "n_pedals": len(cc64_intervals(piano)),
+        "n_cc67": len(cc67),
+        "n_source_tracks": len(piano_tracks),
+    }
+    return out, info
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--meta", default=str(RAW / "metadata.jsonl"))
     p.add_argument("--tar", default=str(RAW / "midi_archive.tar.gz"))
-    p.add_argument("--out", default=str(PREP_PIANO))
+    p.add_argument("--out", default=str(PREP))
     p.add_argument("--val_frac", type=float, default=0.03)
     p.add_argument("--use_extracted", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--use_family", action=argparse.BooleanOptionalAction, default=True)
@@ -191,13 +189,13 @@ def main():
     p.add_argument("--min_notes", type=int, default=100)
     p.add_argument("--min_beats", type=float, default=32)
     p.add_argument("--max_notes_per_beat", type=float, default=24)
-    p.add_argument("--min_coverage", type=float, default=0.5,
-                   help="piano part must span at least this fraction of the piece")
+    p.add_argument("--min_coverage", type=float, default=0.5)
     a = p.parse_args()
 
     out = Path(a.out)
     (out / "midi").mkdir(parents=True, exist_ok=True)
     stats = Counter()
+
     t0 = time.time()
     cand = {}
     with open(a.meta, encoding="utf8") as f:
@@ -210,17 +208,22 @@ def main():
             split = "test" if row["test_set"] else ("val" if h01(row["location"]) < a.val_frac else "train")
             cand[row["location"]] = {
                 "id": hashlib.sha1(row["location"].encode()).hexdigest()[:16],
-                "location": row["location"], "split": split, "category": cat,
+                "location": row["location"],
+                "split": split,
+                "category": cat,
                 "has_text": cat == "solo" and text_ok(row, a),
                 "caption": (row.get("caption") or "").strip(),
-                "key": normalise_key(row.get("key")), "tempo": float(row["tempo"]),
-                "tempo_word": row.get("tempo_word"), "time_signature": row["time_signature"],
-                "genre": row.get("genre"), "genre_prob": row.get("genre_prob"),
-                "mood": row.get("mood"), "mood_prob": row.get("mood_prob"),
+                "key": normalise_key(row.get("key")),
+                "tempo": float(row["tempo"]),
+                "tempo_word": row.get("tempo_word"),
+                "time_signature": row["time_signature"],
+                "genre": row.get("genre"),
+                "genre_prob": row.get("genre_prob"),
+                "mood": row.get("mood"),
+                "mood_prob": row.get("mood_prob"),
             }
     stats["meta_pass"] = len(cand)
-    print(f"[meta] {stats['meta_total']} rows -> {len(cand)} piano candidates ({time.time()-t0:.1f}s): "
-          + str(Counter((c["split"], c["category"]) for c in cand.values()).most_common()), flush=True)
+    print(f"[meta] {stats['meta_total']} rows -> {len(cand)} candidates ({time.time() - t0:.1f}s)", flush=True)
 
     t0 = time.time()
     kept = {"train": [], "val": [], "test": []}
@@ -239,9 +242,6 @@ def main():
             score, info = extract_piano(fobj.read(), a, stats)
             if score is None:
                 continue
-            expected_iv = info.pop("_pedal_iv")
-            if not pedal_roundtrip_ok(score, expected_iv):
-                raise RuntimeError(f"sustain pedal changed in MIDI round-trip for {loc}")
             stats["with_sustain"] += bool(info["n_pedals"])
             rec = cand[loc]
             rec.update(info)
@@ -252,26 +252,32 @@ def main():
             kept[rec["split"]].append(rec)
             stats[f"kept_{rec['category']}"] += 1
             if stats["tar_members"] % 20000 == 0:
-                print(f"[tar] {stats['tar_members']} members, kept {sum(map(len, kept.values()))} "
-                      f"({time.time()-t0:.0f}s)", flush=True)
-    print(f"[tar] done in {time.time()-t0:.0f}s", flush=True)
+                print(
+                    f"[tar] {stats['tar_members']} members, kept {sum(map(len, kept.values()))} "
+                    f"({time.time() - t0:.0f}s)",
+                    flush=True,
+                )
+    print(f"[tar] done in {time.time() - t0:.0f}s", flush=True)
 
     seen = {}
-    for k, rs in kept.items():
-        rs.sort(key=lambda r: h01("order:" + r["location"]))
-        for r in rs:
+    for split, rows in kept.items():
+        rows.sort(key=lambda r: h01("order:" + r["location"]))
+        for r in rows:
             if r["location"] in seen:
-                raise RuntimeError(f"LEAKAGE: {r['location']} in {seen[r['location']]} and {k}")
-            seen[r["location"]] = k
-        with open(out / f"manifest_{k}.jsonl", "w", encoding="utf8") as f:
-            for r in rs:
+                raise RuntimeError(f"leakage: {r['location']} in {seen[r['location']]} and {split}")
+            seen[r["location"]] = split
+        with open(out / f"manifest_{split}.jsonl", "w", encoding="utf8") as f:
+            for r in rows:
                 f.write(json.dumps(r) + "\n")
-        by = Counter(r["category"] for r in rs)
-        print(f"[manifest] {k}: {len(rs)} pieces {dict(by)}, with text: {sum(r['has_text'] for r in rs)}", flush=True)
+        by_cat = Counter(r["category"] for r in rows)
+        print(f"[manifest] {split}: {len(rows)} pieces {dict(by_cat)}, with text: {sum(r['has_text'] for r in rows)}", flush=True)
+
     report = dict(stats)
     report["args"] = vars(a)
-    report["manifest"] = {k: {"pieces": len(rs), "with_text": sum(r["has_text"] for r in rs),
-                              **Counter(r["category"] for r in rs)} for k, rs in kept.items()}
+    report["manifest"] = {
+        k: {"pieces": len(rs), "with_text": sum(r["has_text"] for r in rs), **Counter(r["category"] for r in rs)}
+        for k, rs in kept.items()
+    }
     (out / "prep_report.json").write_text(json.dumps(report, indent=1))
 
 
