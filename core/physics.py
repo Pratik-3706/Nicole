@@ -114,48 +114,50 @@ class AcousticWaveField(nn.Module):
         cc64 = events[..., F_CC64].float()
         cc67 = events[..., F_CC67].float()
 
-        # One CUDA cummax tracks the latest active finger-release time for every key.
-        t_end = torch.where(is_note, t_f + dur_s, torch.zeros_like(t_f))
-        end_mat = torch.zeros(b, n, N_PITCH, dtype=torch.float32, device=device)
-        end_mat.scatter_add_(2, pitch.unsqueeze(-1), t_end.unsqueeze(-1))
-        t_off = torch.cummax(end_mat, dim=1).values  # [B, N, 88]
+        # Parameter-free physics scan runs outside autograd to avoid retaining scan buffers.
+        with torch.no_grad():
+            # One CUDA cummax tracks the latest active finger-release time for every key.
+            t_end = torch.where(is_note, t_f + dur_s, torch.zeros_like(t_f))
+            end_mat = torch.zeros(b, n, N_PITCH, dtype=torch.float32, device=device)
+            end_mat.scatter_add_(2, pitch.unsqueeze(-1), t_end.unsqueeze(-1))
+            t_off = torch.cummax(end_mat, dim=1).values  # [B, N, 88]
 
-        zero_t = torch.zeros(b, 1, dtype=torch.float32, device=device)
-        zero_p = torch.zeros(b, 1, N_PITCH, dtype=torch.float32, device=device)
-        t_prev = torch.cat([zero_t, t_f[:, :-1]], dim=1)
-        t_off_prev = torch.cat([zero_p, t_off[:, :-1]], dim=1)
-        cc64_prev = torch.cat([zero_t, cc64[:, :-1]], dim=1)
+            zero_t = torch.zeros(b, 1, dtype=torch.float32, device=device)
+            zero_p = torch.zeros(b, 1, N_PITCH, dtype=torch.float32, device=device)
+            t_prev = torch.cat([zero_t, t_f[:, :-1]], dim=1)
+            t_off_prev = torch.cat([zero_p, t_off[:, :-1]], dim=1)
+            cc64_prev = torch.cat([zero_t, cc64[:, :-1]], dim=1)
 
-        dt = (t_f - t_prev).clamp(min=0.0).unsqueeze(-1)              # [B, N, 1]
-        dt_held = (t_off_prev - t_prev.unsqueeze(-1)).clamp(min=0.0).minimum(dt)
-        dt_free = (dt - dt_held).clamp(min=0.0)
+            dt = (t_f - t_prev).clamp(min=0.0).unsqueeze(-1)              # [B, N, 1]
+            dt_held = (t_off_prev - t_prev.unsqueeze(-1)).clamp(min=0.0).minimum(dt)
+            dt_free = (dt - dt_held).clamp(min=0.0)
 
-        g_prev = (cc64_prev / 4.0).view(b, n, 1, 1)
-        a_open = self.alpha_open.view(1, 1, 3, N_PITCH)
-        a_damp = self.alpha_damp.view(1, 1, 3, N_PITCH)
-        eff_free = g_prev * a_open + (1.0 - g_prev) * a_damp
-        decay = torch.exp(-(a_open * dt_held.unsqueeze(2) + eff_free * dt_free.unsqueeze(2)).clamp(max=40.0))
-        decay[:, 0] = 0.0
+            g_prev = (cc64_prev / 4.0).view(b, n, 1, 1)
+            a_open = self.alpha_open.view(1, 1, 3, N_PITCH)
+            a_damp = self.alpha_damp.view(1, 1, 3, N_PITCH)
+            eff_free = g_prev * a_open + (1.0 - g_prev) * a_damp
+            decay = torch.exp(-(a_open * dt_held.unsqueeze(2) + eff_free * dt_free.unsqueeze(2)).clamp(max=40.0))
+            decay[:, 0] = 0.0
 
-        amp = ((vel + 1.0) / 32.0) * (1.0 - 0.15 * cc67)
-        amp = torch.where(is_note, amp, torch.zeros_like(amp))
-        imp = torch.zeros(b, n, N_PITCH, dtype=torch.float32, device=device)
-        imp.scatter_add_(2, pitch.unsqueeze(-1), amp.unsqueeze(-1))
-        imp3 = imp.unsqueeze(2).expand(b, n, 3, N_PITCH).contiguous()
+            amp = ((vel + 1.0) / 32.0) * (1.0 - 0.15 * cc67)
+            amp = torch.where(is_note, amp, torch.zeros_like(amp))
+            imp = torch.zeros(b, n, N_PITCH, dtype=torch.float32, device=device)
+            imp.scatter_add_(2, pitch.unsqueeze(-1), amp.unsqueeze(-1))
+            imp3 = imp.unsqueeze(2).expand(b, n, 3, N_PITCH).contiguous()
 
-        # Parallel Hillis-Steele inclusive linear recurrence scan: r_k = a_k * r_{k-1} + b_k
-        a_s = decay
-        b_s = imp3
-        step = 1
-        while step < n:
-            b_next = b_s.clone()
-            a_next = a_s.clone()
-            b_next[:, step:] = a_s[:, step:] * b_s[:, :-step] + b_s[:, step:]
-            a_next[:, step:] = a_s[:, step:] * a_s[:, :-step]
-            a_s, b_s = a_next, b_next
-            step <<= 1
+            # Parallel Hillis-Steele inclusive linear recurrence scan: r_k = a_k * r_{k-1} + b_k
+            a_s = decay
+            b_s = imp3
+            step = 1
+            while step < n:
+                b_next = b_s.clone()
+                a_next = a_s.clone()
+                b_next[:, step:] = a_s[:, step:] * b_s[:, :-step] + b_s[:, step:]
+                a_next[:, step:] = a_s[:, step:] * a_s[:, :-step]
+                a_s, b_s = a_next, b_next
+                step <<= 1
 
-        r_post = b_s  # [B, N, 3, 88]
+            r_post = b_s  # [B, N, 3, 88]
         r_mix = self._mix_bases(r_post)
         feats, rough = self._readout_features(r_mix, cc64)
         emb = self.out_proj(feats.to(self.out_proj.weight.dtype))

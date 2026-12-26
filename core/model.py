@@ -77,7 +77,7 @@ class ModelConfig:
     global_layers: list[int] = field(default_factory=lambda: [7, 15])
     local_layers: list[int] = field(default_factory=lambda: [3, 11])
     window_size: int = 512
-    chunk_size: int = 64
+    chunk_size: int = 32
     d_head: int = 256
     d_t5: int = 1024
     clap_dim: int = 512

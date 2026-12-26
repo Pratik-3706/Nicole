@@ -132,7 +132,7 @@ def chunk_gated_delta_wy(
     v: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
-    chunk_size: int = 64,
+    chunk_size: int = 32,
     init_state: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact chunkwise WY gated delta-rule recurrence in FP32.
@@ -172,22 +172,30 @@ def chunk_gated_delta_wy(
 
     # Mask BEFORE exp so positive differences in the upper triangle never overflow.
     diff = gamma.unsqueeze(-1) - gamma.unsqueeze(-2)  # [B, H, M, C, C]
-    decay_strict = torch.exp(diff.clamp(max=0.0)).masked_fill(~strict_lower, 0.0)
-    decay_eq = torch.exp(diff.clamp(max=0.0)).masked_fill(~lower_eq, 0.0)
+    decay = torch.exp(diff.clamp(max=0.0))
+    decay_strict = decay.masked_fill(~strict_lower, 0.0)
+    decay_eq = decay.masked_fill(~lower_eq, 0.0)
+    del diff, decay
 
     kk = torch.matmul(kc, kc.transpose(-1, -2))
     a_mat = bc.unsqueeze(-1) * decay_strict * kk
+    del decay_strict, kk
     eye = torch.eye(c, device=q.device, dtype=torch.float32)
     lhs = eye + a_mat
+    del a_mat
 
     rhs_v = bc.unsqueeze(-1) * vc
     rhs_k = (bc * torch.exp(gamma)).unsqueeze(-1) * kc
     rhs = torch.cat([rhs_v, rhs_k], dim=-1)  # [B, H, M, C, 2D]
+    del rhs_v, rhs_k
     solved = torch.linalg.solve_triangular(lhs, rhs, upper=False, unitriangular=True)
+    del lhs, rhs
     u0, w_wy = solved[..., :d], solved[..., d:]
+    del solved
 
     qk = torch.matmul(qc, kc.transpose(-1, -2))
     mask_qk = decay_eq * qk
+    del decay_eq, qk
     q_scaled = qc * torch.exp(gamma).unsqueeze(-1)
     gamma_last = gamma[..., -1:]  # [B, H, M, 1]
     k_to_end = kc * torch.exp((gamma_last - gamma).clamp(max=0.0)).unsqueeze(-1)
@@ -213,7 +221,7 @@ def chunk_gated_delta_wy(
 class MusicalTimeGatedDeltaWave(nn.Module):
     """O(N) oscillatory gated delta-rule wave layer with O(1) inference state."""
 
-    def __init__(self, d_model: int, n_heads: int, ffn_hidden: int, dropout: float = 0.1, chunk_size: int = 64):
+    def __init__(self, d_model: int, n_heads: int, ffn_hidden: int, dropout: float = 0.1, chunk_size: int = 32):
         super().__init__()
         assert d_model % n_heads == 0
         self.n_heads = n_heads
@@ -409,7 +417,7 @@ class ParticleAttentionBlock(nn.Module):
 
         tk = k.shape[2]
         dp = self.dropout if self.training and cache is None else 0.0
-        if self.is_global and tk == n:
+        if (self.is_global or tk <= self.window_size) and tk == n:
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=dp, enable_gqa=True)
         elif self.is_global:
             i = torch.arange(tk - n, tk, device=h.device)[:, None]
