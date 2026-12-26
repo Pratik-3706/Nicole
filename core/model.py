@@ -168,6 +168,12 @@ class HarmonicHelixEmbedding(nn.Module):
             + self.ts_emb(ev[..., F_TS].clamp(0, N_TS - 1).long()),
             torch.zeros_like(x),
         )
+        # BOS carries key_id in F_PITCH and is_expressive in F_VOICE.
+        x = x + torch.where(
+            is_bos,
+            self.pitch_emb(pitch) + self.voice_emb(ev[..., F_VOICE].clamp(0, N_VOICE - 1).long()),
+            torch.zeros_like(x),
+        )
         p_vec = self.pitch_emb(pitch) + self.helix_proj(self.helix_basis[pitch].to(self.helix_proj.weight.dtype))
         x = x + torch.where(
             is_note,
@@ -467,7 +473,7 @@ class NicoleModel(nn.Module):
         is_bar = (et == T_BAR)
         is_pos = is_note | (et == T_PEDAL)
         is_ped = is_pos | is_bar
-        is_micro = is_pos & is_expressive[:, None].bool()
+        is_micro = is_pos  # train on all pieces so quantized scores learn 0ms instead of noise
 
         l_type = _masked_ce(logits["type"], et, valid)
         l_pos = _masked_ce(logits["pos"], tgt[..., F_POS], is_pos)
@@ -603,6 +609,7 @@ class NicoleModel(nn.Module):
         top_p: float,
         gen: torch.Generator,
         allow_eos: bool = False,
+        expressive: bool = False,
         forced_ts: int | None = None,
         forced_bpm_bin: int | None = None,
     ) -> tuple[torch.Tensor, float]:
@@ -637,7 +644,8 @@ class NicoleModel(nn.Module):
         else:
             type_mask[T_NOTE] = True
             type_mask[T_PEDAL] = True
-            type_mask[T_BAR] = bars_done < target_bars
+            # Keep BAR open at target_bars so the caller stops cleanly instead of jamming notes at bar end.
+            type_mask[T_BAR] = True
             if allow_eos or bars_done >= target_bars:
                 type_mask[T_EOS] = True
         et = cfg_sample(head.head_type(s), type_mask)
@@ -661,10 +669,12 @@ class NicoleModel(nn.Module):
             row[F_MICRO] = 15
             micro_b = 15
         else:
-            ts_id = bar_ts_id
+            ts_id = 0  # NOTE/PEDAL rows carry F_TS=0 during training
             bpm_b = 0
             pos_mask = torch.zeros(N_POS, dtype=torch.bool, device=device)
             lo_pos = max(0, min(max_pos, prev_pos if prev_type in (T_NOTE, T_PEDAL) else 0))
+            if prev_type == T_NOTE and prev_pitch >= N_PITCH - 1 and lo_pos < max_pos:
+                lo_pos += 1
             pos_mask[lo_pos:max_pos + 1] = True
             pos = cfg_sample(head.head_pos(s), pos_mask)
             row[F_POS] = pos
@@ -676,14 +686,17 @@ class NicoleModel(nn.Module):
             + head.e_ts(torch.tensor([ts_id, ts_id], device=device))
         )
 
-        # 3. Micro timing (lighter CFG to preserve human rubato)
+        # 3. Micro timing (lock to 0ms when not expressive; lighter CFG when expressive)
         if et in (T_NOTE, T_PEDAL):
-            micro_mask = torch.ones(N_MICRO, dtype=torch.bool, device=device)
-            if prev_type in (T_NOTE, T_PEDAL) and pos == prev_pos:
-                micro_mask[:prev_micro] = False
-                if not micro_mask.any():
-                    micro_mask[prev_micro] = True
-            micro_b = cfg_sample(head.head_micro(s), micro_mask, g_override=min(1.2, guidance_scale))
+            if expressive:
+                micro_mask = torch.ones(N_MICRO, dtype=torch.bool, device=device)
+                if prev_type in (T_NOTE, T_PEDAL) and pos == prev_pos:
+                    micro_mask[:prev_micro] = False
+                    if not micro_mask.any():
+                        micro_mask[prev_micro] = True
+                micro_b = cfg_sample(head.head_micro(s), micro_mask, g_override=min(1.2, guidance_scale))
+            else:
+                micro_b = 15
             row[F_MICRO] = micro_b
         else:
             micro_b = 15

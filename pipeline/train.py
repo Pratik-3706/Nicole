@@ -282,7 +282,9 @@ def main():
         if st.get("epoch_complete", True):
             start_epoch = st["epoch"] + 1
         else:
-            start_epoch, resume_micro = st["epoch"], st["micro_in_epoch"]
+            start_epoch = st["epoch"]
+            seen_seqs = st["micro_in_epoch"] * st.get("micro_batch", a.micro_batch)
+            resume_micro = seen_seqs // a.micro_batch
             acc0 = st["accumulators"]
         print(f"[resume] {rd}: epoch {start_epoch}, step {step}, micro {resume_micro}", flush=True)
 
